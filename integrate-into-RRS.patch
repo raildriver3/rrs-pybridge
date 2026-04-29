@@ -1,0 +1,1091 @@
+From df2f34c6fcd6bad21b8a905b6d93dafe1c4c8c9c Mon Sep 17 00:00:00 2001
+From: qwencire123 <qwencire123@yandex.ru>
+Date: Wed, 29 Apr 2026 05:13:55 +0000
+Subject: [PATCH] Add pybridge plugin for Python (and other) external clients
+
+The new simulator/pybridge plugin streams the full feedback_signals_t
+array over UDP and accepts control_signals_t updates over TCP, exposing
+RRS state to any tooling without requiring a Qt-aware C++ DLL on the
+client side.
+
+Includes a Python client package (pyrrs) with a ready-made signal
+preset for the VL60k/VL60pk locomotive.
+
+Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+---
+ cfg/devices/pybridge/pybridge.xml             |  23 ++
+ simulator/CMakeLists.txt                      |   1 +
+ simulator/pybridge/CMakeLists.txt             |  31 ++
+ simulator/pybridge/README.md                  | 105 ++++++
+ simulator/pybridge/include/pybridge.h         |  83 +++++
+ simulator/pybridge/python/.gitignore          |   1 +
+ simulator/pybridge/python/example.py          |  43 +++
+ simulator/pybridge/python/pyproject.toml      |  26 ++
+ simulator/pybridge/python/pyrrs/__init__.py   |  23 ++
+ simulator/pybridge/python/pyrrs/client.py     | 182 +++++++++++
+ .../pybridge/python/pyrrs/signals/__init__.py |  11 +
+ .../pybridge/python/pyrrs/signals/vl60.py     | 132 ++++++++
+ simulator/pybridge/src/pybridge.cpp           | 302 ++++++++++++++++++
+ 13 files changed, 963 insertions(+)
+ create mode 100644 cfg/devices/pybridge/pybridge.xml
+ create mode 100644 simulator/pybridge/CMakeLists.txt
+ create mode 100644 simulator/pybridge/README.md
+ create mode 100644 simulator/pybridge/include/pybridge.h
+ create mode 100644 simulator/pybridge/python/.gitignore
+ create mode 100644 simulator/pybridge/python/example.py
+ create mode 100644 simulator/pybridge/python/pyproject.toml
+ create mode 100644 simulator/pybridge/python/pyrrs/__init__.py
+ create mode 100644 simulator/pybridge/python/pyrrs/client.py
+ create mode 100644 simulator/pybridge/python/pyrrs/signals/__init__.py
+ create mode 100644 simulator/pybridge/python/pyrrs/signals/vl60.py
+ create mode 100644 simulator/pybridge/src/pybridge.cpp
+
+diff --git a/cfg/devices/pybridge/pybridge.xml b/cfg/devices/pybridge/pybridge.xml
+new file mode 100644
+index 0000000..4d633e5
+--- /dev/null
++++ b/cfg/devices/pybridge/pybridge.xml
+@@ -0,0 +1,23 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<Config>
++    <!--
++        Конфигурация плагина pybridge:
++        feedback_signals транслируются в UDP (по умолчанию loopback:54321)
++        управляющие команды принимаются в TCP (loopback:54322)
++        Формат — newline-delimited JSON.
++    -->
++    <Network>
++        <UdpHost>127.0.0.1</UdpHost>
++        <UdpPort>54321</UdpPort>
++        <TcpHost>127.0.0.1</TcpHost>
++        <TcpPort>54322</TcpPort>
++    </Network>
++
++    <Feedback>
++        <!-- Если 1 — отправляем все 1000 сигналов как массив,
++             иначе словарь { "<index>": value }. -->
++        <FullArray>1</FullArray>
++        <!-- Игнорируется при FullArray=1. -->
++        <OnlyActive>0</OnlyActive>
++    </Feedback>
++</Config>
+diff --git a/simulator/CMakeLists.txt b/simulator/CMakeLists.txt
+index ed78550..aa716c5 100644
+--- a/simulator/CMakeLists.txt
++++ b/simulator/CMakeLists.txt
+@@ -20,6 +20,7 @@ add_subdirectory (model)
+ add_subdirectory (simulator)
+ 
+ add_subdirectory (modbus)
++add_subdirectory (pybridge)
+ 
+ add_subdirectory (krm395)
+ add_subdirectory (krm130)
+diff --git a/simulator/pybridge/CMakeLists.txt b/simulator/pybridge/CMakeLists.txt
+new file mode 100644
+index 0000000..ee9d916
+--- /dev/null
++++ b/simulator/pybridge/CMakeLists.txt
+@@ -0,0 +1,31 @@
++set (TARGET pybridge)
++
++project (${TARGET})
++
++set(CMAKE_AUTOMOC ON)
++set(CMAKE_AUTORCC ON)
++set(CMAKE_AUTOUIC ON)
++
++set (LIBRARY_OUTPUT_PATH "../../../plugins")
++set (CMAKE_SHARED_MODULE_PREFIX "")
++
++add_definitions(-DDEVICE_LIB)
++
++find_package(Qt6 COMPONENTS Xml REQUIRED)
++find_package(Qt6 COMPONENTS Network REQUIRED)
++
++file (GLOB INCLUDES "./include/*.h")
++file (GLOB SOURCES  "./src/*.cpp")
++
++add_library (${TARGET} MODULE ${SOURCES} ${INCLUDES})
++
++target_include_directories (${TARGET} PRIVATE ./include/)
++target_include_directories (${TARGET} PRIVATE ../../libJournal/include)
++
++target_link_libraries (${TARGET} Qt6::Xml)
++target_link_libraries (${TARGET} Qt6::Network)
++target_link_libraries (${TARGET} physics)
++target_link_libraries (${TARGET} device)
++target_link_libraries (${TARGET} filesystem)
++target_link_libraries (${TARGET} Journal)
++target_link_libraries (${TARGET} CfgReader)
+diff --git a/simulator/pybridge/README.md b/simulator/pybridge/README.md
+new file mode 100644
+index 0000000..1376d81
+--- /dev/null
++++ b/simulator/pybridge/README.md
+@@ -0,0 +1,105 @@
++# pybridge — мост RRS ↔ Python (и любой другой язык)
++
++`pybridge` — это плагин управления (control panel), который грузится симулятором RRS наряду с `freejoy` или `modbus`. Он не привязан к конкретному локомотиву и не «вытаскивает данные из памяти» — он использует штатный публичный интерфейс `VirtualInterfaceDevice`:
++
++* **Из RRS наружу (UDP)** — каждый тик `process()` плагин шлёт UDP-датаграмму с *полным* массивом `feedback_signals.analogSignal[0..999]`. Это всё, что игра экспортирует во внешние устройства: скорость, давления (ТМ, ГР, УР, ТЦ, ВР), положения рукояток, лампы пульта, токи/напряжения тяговых, состояние пантографов и т.д.
++* **Снаружи в RRS (TCP)** — плагин слушает TCP-сокет и принимает newline-delimited JSON, чтобы устанавливать `control_signals` (виртуальные нажатия кнопок, положения рукояток, etc).
++
++Расшифровка индексов сигналов лежит в аддоне конкретного локомотива, например `addons/vl60/vl60-equipment/include/vl60-signals.h`. Готовый Python-пакет `pyrrs` (см. `python/`) тащит маппинг для VL60k/pk и предоставляет удобный API.
++
++## Установка плагина
++
++`pybridge` собирается автоматически вместе с остальными плагинами:
++
++```
++cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
++cmake --build build
++```
++
++Полученный `pybridge.dll` (Windows) / `pybridge.so` (Linux) кладётся в `plugins/`. В `cfg/control-panel.xml` укажи:
++
++```xml
++<ControlPanel>
++    <Allow>1</Allow>
++    <Plugin>pybridge</Plugin>
++    <ConfigDir>devices/pybridge</ConfigDir>
++    <RequestInterval>20</RequestInterval>
++    <Vehicle>0</Vehicle>
++</ControlPanel>
++```
++
++Параметры сети — в `cfg/devices/pybridge/pybridge.xml`:
++
++```xml
++<Config>
++    <Network>
++        <UdpHost>127.0.0.1</UdpHost>
++        <UdpPort>54321</UdpPort>
++        <TcpHost>127.0.0.1</TcpHost>
++        <TcpPort>54322</TcpPort>
++    </Network>
++    <Feedback>
++        <FullArray>1</FullArray>
++        <OnlyActive>0</OnlyActive>
++    </Feedback>
++</Config>
++```
++
++## Протокол
++
++### UDP (RRS → клиент)
++
++Каждый датаграммный пакет — JSON-объект (компактный, без пробелов):
++
++```json
++{
++  "t": 1745000123456,
++  "count": 1000,
++  "active": [38, 47, 48, 49, 50, ...],
++  "values": [0.0, 0.0, ..., 23.5, ..., 0.32, ...]
++}
++```
++
++* `t` — `QDateTime::currentMSecsSinceEpoch()` на момент отправки.
++* `count` — длина `values`.
++* `active` — индексы сигналов, у которых `is_active=true` в `feedback_signals`.
++* `values` — массив из `count` чисел, индекс совпадает с индексом в исходниках RRS (например `CAB1_3SL2M_SPEED=38`). При `FullArray=0` поле `values` приходит как объект `{"<index>": value, ...}` и содержит только активные сигналы.
++
++### TCP (клиент → RRS)
++
++Newline-delimited JSON. На каждую команду плагин отвечает строкой `{"ack": <число обновлённых сигналов>}` или `{"error": "..."}`.
++
++```json
++{"control": {"1": 1.0, "2": 3.0, "3": 0.5}}
++```
++
++Индексы — это `CS_*` из `simulator/device/include/control-signals.h`:
++
++| `CS_READY`        | 0 |
++| `CS_RBS`          | 1 |
++| `CS_BRAKE_CRANE`  | 2 |
++| `CS_LOCO_CRANE`   | 3 |
++| `CS_RELEASE_VALVE`| 4 |
++
++(Для расширенного управления через виртуальную клавиатуру/команды конкретного локомотива достаточно просто использовать те же индексы, что слушает соответствующий аддон.)
++
++## Python (`pyrrs`)
++
++```bash
++pip install -e simulator/pybridge/python
++```
++
++```python
++from pyrrs import RRSClient
++from pyrrs.signals import vl60 as sig
++
++with RRSClient() as rrs:
++    while True:
++        print(rrs.get(sig.CAB1_3SL2M_SPEED), rrs.get(sig.CAB1_PRESSURE_BP))
++```
++
++См. также [`python/example.py`](python/example.py).
++
++## Лицензия
++
++Плагин и Python-клиент распространяются по той же лицензии, что и RRS (GPLv3+).
+diff --git a/simulator/pybridge/include/pybridge.h b/simulator/pybridge/include/pybridge.h
+new file mode 100644
+index 0000000..a7c9034
+--- /dev/null
++++ b/simulator/pybridge/include/pybridge.h
+@@ -0,0 +1,83 @@
++//------------------------------------------------------------------------------
++//
++//      Python bridge plugin for RRS
++//
++//      Streams the full feedback_signals_t array over UDP and accepts
++//      control_signals_t updates over TCP, so external tooling written in
++//      any language (Python, C#, Lua...) can read locomotive state and
++//      drive the cabin without linking against Qt.
++//
++//      Outgoing UDP frames are JSON, one datagram per process() tick:
++//          {"t": <ms>, "active": [...indices...], "values":[...1000 floats...]}
++//
++//      Incoming TCP messages are newline-delimited JSON:
++//          {"control": {"<index>": <value>, ...}}
++//
++//      Configuration: cfg/devices/pybridge/pybridge.xml
++//
++//------------------------------------------------------------------------------
++#ifndef     PYBRIDGE_H
++#define     PYBRIDGE_H
++
++#include    <QHostAddress>
++#include    <QObject>
++
++#include    "virtual-interface-device.h"
++
++class QUdpSocket;
++class QTcpServer;
++class QTcpSocket;
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++class PyBridge : public VirtualInterfaceDevice
++{
++    Q_OBJECT
++
++public:
++
++    explicit PyBridge(QObject *parent = nullptr);
++
++    ~PyBridge() override;
++
++    bool init(QString cfg_path) override;
++
++    void process() override;
++
++private slots:
++
++    void onNewTcpConnection();
++
++    void onTcpClientDisconnected();
++
++    void onTcpReadyRead();
++
++private:
++
++    QUdpSocket  *udp = nullptr;
++
++    QTcpServer  *tcp_server = nullptr;
++
++    QList<QTcpSocket*>  tcp_clients;
++
++    QHostAddress    udp_target_host;
++
++    quint16     udp_target_port = 0;
++
++    QHostAddress    tcp_listen_host;
++
++    quint16     tcp_listen_port = 0;
++
++    bool        send_only_active = false;
++
++    bool        send_full_array = true;
++
++    bool        load_config(QString path);
++
++    QByteArray  buildFeedbackPacket() const;
++
++    void        applyControlPayload(const QByteArray &payload, QTcpSocket *origin);
++};
++
++#endif // PYBRIDGE_H
+diff --git a/simulator/pybridge/python/.gitignore b/simulator/pybridge/python/.gitignore
+new file mode 100644
+index 0000000..c18dd8d
+--- /dev/null
++++ b/simulator/pybridge/python/.gitignore
+@@ -0,0 +1 @@
++__pycache__/
+diff --git a/simulator/pybridge/python/example.py b/simulator/pybridge/python/example.py
+new file mode 100644
+index 0000000..f35f8a8
+--- /dev/null
++++ b/simulator/pybridge/python/example.py
+@@ -0,0 +1,43 @@
++"""Minimal demo: print speed and key pressures from a running RRS instance.
++
++Prerequisites:
++1. Build RRS with the pybridge plugin (it lives in simulator/pybridge).
++2. Edit cfg/control-panel.xml::
++       <Plugin>pybridge</Plugin>
++       <ConfigDir>devices/pybridge</ConfigDir>
++       <Allow>1</Allow>
++3. Start a session in the simulator (any locomotive works; this example uses
++   the VL60 signal preset).
++4. Run this script:
++       python example.py
++"""
++
++from __future__ import annotations
++
++import time
++
++from pyrrs import RRSClient
++from pyrrs.signals import vl60 as sig
++
++
++def main() -> None:
++    with RRSClient() as rrs:
++        try:
++            while True:
++                v_kmh = rrs.get(sig.CAB1_3SL2M_SPEED)
++                p_bp  = rrs.get(sig.CAB1_PRESSURE_BP)
++                p_er  = rrs.get(sig.CAB1_PRESSURE_ER)
++                p_bc  = rrs.get(sig.CAB1_PRESSURE_BC)
++                p_fl  = rrs.get(sig.CAB1_PRESSURE_FL)
++                kme   = rrs.get(sig.CAB1_KM_MAIN_HANDLE_POS)
++                print(
++                    f"V={v_kmh:5.1f}  ТМ={p_bp:.2f}  УР={p_er:.2f}  "
++                    f"ТЦ={p_bc:.2f}  ГР={p_fl:.2f}  KM={kme:+.1f}"
++                )
++                time.sleep(0.1)
++        except KeyboardInterrupt:
++            pass
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/simulator/pybridge/python/pyproject.toml b/simulator/pybridge/python/pyproject.toml
+new file mode 100644
+index 0000000..ec4c66f
+--- /dev/null
++++ b/simulator/pybridge/python/pyproject.toml
+@@ -0,0 +1,26 @@
++[build-system]
++requires = ["setuptools>=61"]
++build-backend = "setuptools.build_meta"
++
++[project]
++name = "pyrrs"
++version = "0.1.0"
++description = "Python client for the RRS (Russian Railway Simulator) pybridge plugin"
++readme = "README.md"
++requires-python = ">=3.9"
++license = {text = "GPL-3.0-or-later"}
++authors = [{name = "RRS contributors"}]
++keywords = ["rrs", "railway", "simulator", "telemetry"]
++classifiers = [
++    "Programming Language :: Python :: 3",
++    "Topic :: Games/Entertainment :: Simulation",
++    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
++]
++
++[project.urls]
++Homepage = "https://github.com/maisvendoo/RRS"
++Source   = "https://github.com/maisvendoo/RRS/tree/v1.9.0-devel/simulator/pybridge"
++
++[tool.setuptools.packages.find]
++where = ["."]
++include = ["pyrrs*"]
+diff --git a/simulator/pybridge/python/pyrrs/__init__.py b/simulator/pybridge/python/pyrrs/__init__.py
+new file mode 100644
+index 0000000..18e6b63
+--- /dev/null
++++ b/simulator/pybridge/python/pyrrs/__init__.py
+@@ -0,0 +1,23 @@
++"""pyrrs - thin Python client for the RRS pybridge plugin.
++
++Connects over UDP (telemetry) and TCP (control) to a running RRS instance
++that has the ``pybridge`` plugin loaded as control panel. See
++``simulator/pybridge/README.md`` in the RRS repo for the protocol.
++
++Example
++-------
++
++    from pyrrs import RRSClient
++    from pyrrs.signals import vl60 as sig
++
++    rrs = RRSClient()
++    while True:
++        v   = rrs.get(sig.CAB1_3SL2M_SPEED)
++        bp  = rrs.get(sig.CAB1_PRESSURE_BP)
++        print(f"{v:5.1f} км/ч  ТМ={bp:.2f} МПа")
++"""
++
++from .client import RRSClient, FeedbackFrame
++
++__all__ = ["RRSClient", "FeedbackFrame"]
++__version__ = "0.1.0"
+diff --git a/simulator/pybridge/python/pyrrs/client.py b/simulator/pybridge/python/pyrrs/client.py
+new file mode 100644
+index 0000000..1545ea6
+--- /dev/null
++++ b/simulator/pybridge/python/pyrrs/client.py
+@@ -0,0 +1,182 @@
++"""Network client for RRS pybridge plugin."""
++
++from __future__ import annotations
++
++import json
++import socket
++import threading
++from dataclasses import dataclass, field
++from typing import Callable, Dict, List, Optional, Union
++
++
++@dataclass
++class FeedbackFrame:
++    """One frame received from the RRS pybridge UDP feed."""
++
++    t_ms: int = 0
++    values: List[float] = field(default_factory=list)
++    active: List[int] = field(default_factory=list)
++
++    def __getitem__(self, idx: int) -> float:
++        if 0 <= idx < len(self.values):
++            return self.values[idx]
++        return 0.0
++
++
++class RRSClient:
++    """Client for the RRS pybridge plugin.
++
++    Parameters
++    ----------
++    udp_listen
++        Address to bind for incoming telemetry. Default ``("0.0.0.0", 54321)``
++        — must match the ``UdpPort`` in ``cfg/devices/pybridge/pybridge.xml``.
++    tcp_target
++        Address of the bridge's TCP control endpoint. Default
++        ``("127.0.0.1", 54322)``.
++    on_frame
++        Optional callback invoked from the receiver thread on every feedback
++        frame.
++    """
++
++    MAX_SIGNALS = 1000
++
++    def __init__(
++        self,
++        udp_listen: tuple[str, int] = ("0.0.0.0", 54321),
++        tcp_target: tuple[str, int] = ("127.0.0.1", 54322),
++        on_frame: Optional[Callable[[FeedbackFrame], None]] = None,
++    ) -> None:
++        self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++        self._udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++        self._udp.bind(udp_listen)
++
++        self._tcp_target = tcp_target
++        self._tcp: Optional[socket.socket] = None
++        self._tcp_lock = threading.Lock()
++
++        self._frame = FeedbackFrame()
++        self._frame_lock = threading.Lock()
++        self._on_frame = on_frame
++
++        self._stop = threading.Event()
++        self._thread = threading.Thread(
++            target=self._reader, name="pyrrs-udp", daemon=True
++        )
++        self._thread.start()
++
++    # ------------------------------------------------------------------
++    # public API
++    # ------------------------------------------------------------------
++    def close(self) -> None:
++        """Stop background threads and close sockets."""
++        self._stop.set()
++        try:
++            self._udp.close()
++        except OSError:
++            pass
++        with self._tcp_lock:
++            if self._tcp is not None:
++                try:
++                    self._tcp.close()
++                except OSError:
++                    pass
++                self._tcp = None
++
++    @property
++    def frame(self) -> FeedbackFrame:
++        """Latest feedback frame (snapshot, safe to read from any thread)."""
++        with self._frame_lock:
++            return FeedbackFrame(
++                t_ms=self._frame.t_ms,
++                values=list(self._frame.values),
++                active=list(self._frame.active),
++            )
++
++    def get(self, index: int) -> float:
++        """Read a single feedback signal value by numeric index."""
++        with self._frame_lock:
++            if 0 <= index < len(self._frame.values):
++                return self._frame.values[index]
++        return 0.0
++
++    def is_active(self, index: int) -> bool:
++        """Whether the signal at ``index`` is marked active by RRS."""
++        with self._frame_lock:
++            return index in self._frame.active
++
++    def send_control(self, mapping: Dict[Union[int, str], float]) -> None:
++        """Push a batch of control_signals updates back to RRS.
++
++        Keys may be either signal indices or strings parseable as int.
++        Values must be numeric and are converted to ``float``.
++        """
++        payload = {"control": {str(int(k)): float(v) for k, v in mapping.items()}}
++        line = (json.dumps(payload) + "\n").encode("utf-8")
++
++        with self._tcp_lock:
++            if self._tcp is None:
++                self._tcp = socket.create_connection(
++                    self._tcp_target, timeout=2.0
++                )
++                self._tcp.settimeout(None)
++            try:
++                self._tcp.sendall(line)
++            except OSError:
++                # reset and try once more
++                try:
++                    self._tcp.close()
++                except OSError:
++                    pass
++                self._tcp = socket.create_connection(
++                    self._tcp_target, timeout=2.0
++                )
++                self._tcp.sendall(line)
++
++    # ------------------------------------------------------------------
++    # internals
++    # ------------------------------------------------------------------
++    def _reader(self) -> None:
++        while not self._stop.is_set():
++            try:
++                data, _ = self._udp.recvfrom(65535)
++            except OSError:
++                return
++
++            try:
++                msg = json.loads(data.decode("utf-8"))
++            except (ValueError, UnicodeDecodeError):
++                continue
++
++            values_field = msg.get("values", [])
++            if isinstance(values_field, list):
++                values = [float(x) for x in values_field]
++            elif isinstance(values_field, dict):
++                count = int(msg.get("count", self.MAX_SIGNALS))
++                values = [0.0] * count
++                for k, v in values_field.items():
++                    try:
++                        values[int(k)] = float(v)
++                    except (ValueError, IndexError):
++                        continue
++            else:
++                continue
++
++            active = [int(x) for x in msg.get("active", []) if isinstance(x, int)]
++            t_ms = int(msg.get("t", 0))
++
++            with self._frame_lock:
++                self._frame = FeedbackFrame(t_ms=t_ms, values=values, active=active)
++
++            if self._on_frame is not None:
++                try:
++                    self._on_frame(self._frame)
++                except Exception:  # noqa: BLE001
++                    # never let user callback kill our reader
++                    pass
++
++    def __enter__(self) -> "RRSClient":
++        return self
++
++    def __exit__(self, *_exc) -> None:
++        self.close()
+diff --git a/simulator/pybridge/python/pyrrs/signals/__init__.py b/simulator/pybridge/python/pyrrs/signals/__init__.py
+new file mode 100644
+index 0000000..708d974
+--- /dev/null
++++ b/simulator/pybridge/python/pyrrs/signals/__init__.py
+@@ -0,0 +1,11 @@
++"""Per-locomotive signal index presets for ``feedback_signals_t``.
++
++The pybridge plugin is universal — it streams the raw 1000-element array
++without naming. These modules provide the index → name mapping defined in
++the corresponding RRS addon (e.g. ``addons/vl60/vl60-equipment/include/
++vl60-signals.h``) so user code does not have to hardcode magic numbers.
++"""
++
++from . import vl60  # noqa: F401
++
++__all__ = ["vl60"]
+diff --git a/simulator/pybridge/python/pyrrs/signals/vl60.py b/simulator/pybridge/python/pyrrs/signals/vl60.py
+new file mode 100644
+index 0000000..ab71ef5
+--- /dev/null
++++ b/simulator/pybridge/python/pyrrs/signals/vl60.py
+@@ -0,0 +1,132 @@
++"""Mirror of ``addons/vl60/vl60-equipment/include/vl60-signals.h``.
++
++Indices for the most useful feedback signals on the VL60k/VL60pk locomotive.
++Generated by hand from the upstream header — keep in sync.
++"""
++
++# Wheelsets / pantographs / shared
++SERIAL_NUMBER       = 0
++WHEELSET_1          = 1
++WHEELSET_2          = 2
++WHEELSET_3          = 3
++WHEELSET_4          = 4
++WHEELSET_5          = 5
++WHEELSET_6          = 6
++
++MAIN_SWITCH_POS     = 100
++PANT1_POS           = 101
++PANT2_POS           = 102
++
++TIME_3SL2M_HOUR     = 105
++TIME_3SL2M_MINUTE   = 106
++
++# --- Cabin 1 -----------------------------------------------------------------
++SPOTLIGHT_FWD                   = 7
++BUFFERLIGHT_FWD_L_WHITE         = 8
++BUFFERLIGHT_FWD_L_RED           = 9
++BUFFERLIGHT_FWD_R_WHITE         = 10
++BUFFERLIGHT_FWD_R_RED           = 11
++CAB1_LIGHT_CABINE               = 12
++CAB1_LIGHT_DEVICES              = 13
++
++CAB1_LS_WHITE                   = 14
++CAB1_LS_RED                     = 15
++CAB1_LS_REDYELLOW               = 16
++CAB1_LS_YELLOW                  = 17
++CAB1_LS_GREEN                   = 18
++CAB1_SIGLIGHT_PSS               = 19
++CAB1_SIGLIGHT_PROPUSK           = 20
++
++CAB1_SIGLIGHT_TR                = 21
++CAB1_SIGLIGHT_TD                = 22
++CAB1_SIGLIGHT_0HP               = 23
++CAB1_SIGLIGHT_VU1               = 24
++CAB1_SIGLIGHT_VU2               = 25
++
++CAB1_SIGLIGHT_FR                = 31
++CAB1_SIGLIGHT_GU                = 32
++CAB1_SIGLIGHT_RB                = 33
++CAB1_SIGLIGHT_GV                = 34
++CAB1_SIGLIGHT_RZ_RKZ            = 35
++CAB1_SIGLIGHT_RP                = 36
++CAB1_SIGLIGHT_RPO               = 37
++
++# Speedometer 3SL2M
++CAB1_3SL2M_SPEED                = 38
++CAB1_3SL2M_SHAFT                = 39
++
++# Gauges / pressures
++CAB1_P_AUX_PRESSURE             = 40
++CAB1_P_BATTERY_VOLTMETER        = 41
++CAB1_INPUT_VOLTAGE              = 42
++CAB1_ENGINE_VOLTAGE             = 43
++CAB1_ENGINE_CURRENT_FWD         = 44
++CAB1_ENGINE_CURRENT_BWD         = 45
++CAB1_SELSIN_EKG_POS             = 46
++CAB1_PRESSURE_BC                = 47   # тормозные цилиндры
++CAB1_PRESSURE_FL                = 48   # главный резервуар
++CAB1_PRESSURE_BP                = 49   # тормозная магистраль
++CAB1_PRESSURE_ER                = 50   # уравнительный резервуар
++
++# Driver controller (KME)
++CAB1_KM_IS_REVERS_HANDLE        = 51
++CAB1_KM_REVERS_HANDLE_POS       = 52
++CAB1_KM_MAIN_HANDLE_POS         = 53
++
++# Brake equipment
++CAB1_UBT_IS_KEY_HANDLE          = 54
++CAB1_UBT_KEY_HANDLE_POS         = 55
++CAB1_UBT_COMBINE_CRANE_POS      = 56
++CAB1_BRAKE_CRANE_HANDLE_POS     = 57
++CAB1_LOCO_CRANE_HANDLE_POS      = 58
++CAB1_AUTOSTOP_IS_KEY            = 59
++CAB1_AUTOSTOP_KEY_POS           = 60
++
++# Toggles - far row
++CAB1_TUMBLER_SPOTLIGHT_HIGH     = 61
++CAB1_TUMBLER_SPOTLIGHT_LOW      = 62
++CAB1_TUMBLER_RADIO              = 63
++CAB1_TUMBLER_CONTROL_LINES      = 64
++CAB1_TUMBLER_PANT1              = 65
++CAB1_TUMBLER_PANT2              = 66
++CAB1_TUMBLER_PANTS              = 67
++CAB1_RETURN_MAIN_SWITCH         = 68
++CAB1_TUMBLER_MAIN_SWITCH        = 69
++CAB1_TUMBLER_EPB                = 70
++
++# Toggles - near row
++CAB1_TUMBLER_AUTOSAND           = 71
++CAB1_TUMBLER_FAN6               = 72
++CAB1_TUMBLER_FAN5               = 73
++CAB1_TUMBLER_FAN4               = 74
++CAB1_TUMBLER_FAN3               = 75
++CAB1_TUMBLER_FAN2               = 76
++CAB1_TUMBLER_FAN1               = 77
++CAB1_TUMBLER_COMPRESSOR         = 78
++CAB1_TUMBLER_PHASESPLITTER      = 79
++
++# Vigilance handles
++CAB1_RBS                        = 94
++CAB1_RB_1                       = 95
++CAB1_RBP                        = 96
++
++CAB1_TIFON                      = 97
++CAB1_WHISTLE                    = 98
++CAB1_SAND                       = 99
++
++# --- Cabin 2 ----------------------------------------------------------------
++# Cabin 2 mirrors cabin 1 with offset = (SPOTLIGHT_BWD - SPOTLIGHT_FWD) = 100.
++# The full enum (107..199) is in vl60-signals.h; resolve at runtime if needed:
++CAB_OFFSET                      = 100
++
++def cab2(cab1_index: int) -> int:
++    """Return the cabin-2 index corresponding to a cabin-1 signal name."""
++    return cab1_index + CAB_OFFSET
++
++
++# Convenience name → index map for generic dashboards.
++NAMES: dict[str, int] = {
++    name: value
++    for name, value in list(globals().items())
++    if name.isupper() and isinstance(value, int) and not name.startswith("_")
++}
+diff --git a/simulator/pybridge/src/pybridge.cpp b/simulator/pybridge/src/pybridge.cpp
+new file mode 100644
+index 0000000..22fb1c6
+--- /dev/null
++++ b/simulator/pybridge/src/pybridge.cpp
+@@ -0,0 +1,302 @@
++//------------------------------------------------------------------------------
++//
++//      Python bridge plugin for RRS
++//
++//------------------------------------------------------------------------------
++#include    "pybridge.h"
++
++#include    <CfgReader.h>
++#include    <Journal.h>
++
++#include    <QByteArray>
++#include    <QDateTime>
++#include    <QDir>
++#include    <QJsonArray>
++#include    <QJsonDocument>
++#include    <QJsonObject>
++#include    <QJsonValue>
++#include    <QTcpServer>
++#include    <QTcpSocket>
++#include    <QUdpSocket>
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++PyBridge::PyBridge(QObject *parent)
++    : VirtualInterfaceDevice(parent)
++{
++    cfg_dir = "pybridge";
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++PyBridge::~PyBridge()
++{
++    for (auto *c : qAsConst(tcp_clients))
++    {
++        c->disconnectFromHost();
++        c->deleteLater();
++    }
++    tcp_clients.clear();
++
++    if (tcp_server != nullptr)
++    {
++        tcp_server->close();
++        tcp_server->deleteLater();
++        tcp_server = nullptr;
++    }
++
++    if (udp != nullptr)
++    {
++        udp->close();
++        udp->deleteLater();
++        udp = nullptr;
++    }
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++bool PyBridge::init(QString cfg_path)
++{
++    if (!load_config(cfg_path + QDir::separator() + "pybridge.xml"))
++    {
++        Journal::instance()->error("PyBridge: config not found at " + cfg_path);
++        return false;
++    }
++
++    udp = new QUdpSocket(this);
++    if (!udp->bind(QHostAddress::AnyIPv4, 0, QUdpSocket::ShareAddress))
++    {
++        Journal::instance()->error("PyBridge: failed to bind UDP sender socket: "
++                                   + udp->errorString());
++        return false;
++    }
++    Journal::instance()->info(QString("PyBridge: UDP feedback -> %1:%2")
++                              .arg(udp_target_host.toString())
++                              .arg(udp_target_port));
++
++    tcp_server = new QTcpServer(this);
++    connect(tcp_server, &QTcpServer::newConnection,
++            this, &PyBridge::onNewTcpConnection);
++
++    if (!tcp_server->listen(tcp_listen_host, tcp_listen_port))
++    {
++        Journal::instance()->error("PyBridge: failed to listen on TCP "
++                                   + tcp_listen_host.toString()
++                                   + ":" + QString::number(tcp_listen_port)
++                                   + " - " + tcp_server->errorString());
++        return false;
++    }
++    Journal::instance()->info(QString("PyBridge: TCP control listening on %1:%2")
++                              .arg(tcp_server->serverAddress().toString())
++                              .arg(tcp_server->serverPort()));
++
++    return true;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void PyBridge::process()
++{
++    if (udp != nullptr && udp_target_port != 0)
++    {
++        const QByteArray packet = buildFeedbackPacket();
++        udp->writeDatagram(packet, udp_target_host, udp_target_port);
++
++        for (auto *c : qAsConst(tcp_clients))
++        {
++            if (c->state() == QAbstractSocket::ConnectedState)
++            {
++                c->write(packet);
++                c->write("\n");
++            }
++        }
++    }
++
++    emit sendControlSignals(control_signals);
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void PyBridge::onNewTcpConnection()
++{
++    while (tcp_server->hasPendingConnections())
++    {
++        QTcpSocket *client = tcp_server->nextPendingConnection();
++        connect(client, &QTcpSocket::readyRead,
++                this, &PyBridge::onTcpReadyRead);
++        connect(client, &QTcpSocket::disconnected,
++                this, &PyBridge::onTcpClientDisconnected);
++        tcp_clients.append(client);
++
++        Journal::instance()->info("PyBridge: TCP client connected from "
++                                  + client->peerAddress().toString()
++                                  + ":" + QString::number(client->peerPort()));
++    }
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void PyBridge::onTcpClientDisconnected()
++{
++    auto *client = qobject_cast<QTcpSocket*>(sender());
++    if (client == nullptr)
++        return;
++
++    tcp_clients.removeAll(client);
++    Journal::instance()->info("PyBridge: TCP client disconnected");
++    client->deleteLater();
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void PyBridge::onTcpReadyRead()
++{
++    auto *client = qobject_cast<QTcpSocket*>(sender());
++    if (client == nullptr)
++        return;
++
++    while (client->canReadLine())
++    {
++        QByteArray line = client->readLine().trimmed();
++        if (line.isEmpty())
++            continue;
++
++        applyControlPayload(line, client);
++    }
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++QByteArray PyBridge::buildFeedbackPacket() const
++{
++    QJsonObject root;
++    root["t"] = QJsonValue::fromVariant(QDateTime::currentMSecsSinceEpoch());
++
++    QJsonArray active;
++    if (send_full_array)
++    {
++        QJsonArray values;
++        for (size_t i = 0; i < feedback_signals_t::MAX_FEEDBACK_SIGNALS; ++i)
++        {
++            const auto &s = feedback_signals.analogSignal[i];
++            values.append(static_cast<double>(s.cur_value));
++            if (s.is_active)
++                active.append(static_cast<int>(i));
++        }
++        root["values"] = values;
++    }
++    else
++    {
++        QJsonObject values;
++        for (size_t i = 0; i < feedback_signals_t::MAX_FEEDBACK_SIGNALS; ++i)
++        {
++            const auto &s = feedback_signals.analogSignal[i];
++            if (send_only_active && !s.is_active)
++                continue;
++            values[QString::number(i)] = static_cast<double>(s.cur_value);
++            if (s.is_active)
++                active.append(static_cast<int>(i));
++        }
++        root["values"] = values;
++    }
++
++    root["active"] = active;
++    root["count"] = static_cast<int>(feedback_signals_t::MAX_FEEDBACK_SIGNALS);
++
++    return QJsonDocument(root).toJson(QJsonDocument::Compact);
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void PyBridge::applyControlPayload(const QByteArray &payload, QTcpSocket *origin)
++{
++    QJsonParseError err;
++    const QJsonDocument doc = QJsonDocument::fromJson(payload, &err);
++    if (err.error != QJsonParseError::NoError || !doc.isObject())
++    {
++        Journal::instance()->warning("PyBridge: malformed control payload: "
++                                     + err.errorString());
++        if (origin != nullptr)
++            origin->write("{\"error\":\"bad json\"}\n");
++        return;
++    }
++
++    const QJsonObject root = doc.object();
++    const QJsonValue ctrl = root.value("control");
++    if (!ctrl.isObject())
++    {
++        if (origin != nullptr)
++            origin->write("{\"error\":\"missing 'control' object\"}\n");
++        return;
++    }
++
++    const QJsonObject ctrl_obj = ctrl.toObject();
++    int updated = 0;
++    for (auto it = ctrl_obj.constBegin(); it != ctrl_obj.constEnd(); ++it)
++    {
++        bool ok = false;
++        const int idx = it.key().toInt(&ok);
++        if (!ok || idx < 0
++            || idx >= static_cast<int>(control_signals_t::MAX_CONTROL_SIGNALS))
++            continue;
++
++        const float value = static_cast<float>(it.value().toDouble());
++        control_signals.analogSignal[idx].is_active = true;
++        control_signals.analogSignal[idx].setValue(value);
++        ++updated;
++    }
++
++    if (origin != nullptr)
++    {
++        QByteArray ack = "{\"ack\":" + QByteArray::number(updated) + "}\n";
++        origin->write(ack);
++    }
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++bool PyBridge::load_config(QString path)
++{
++    CfgReader cfg;
++    if (!cfg.load(path))
++        return false;
++
++    QString udp_host_s = "127.0.0.1";
++    int     udp_port_i = 54321;
++    QString tcp_host_s = "127.0.0.1";
++    int     tcp_port_i = 54322;
++
++    cfg.getString("Network", "UdpHost", udp_host_s);
++    cfg.getInt   ("Network", "UdpPort", udp_port_i);
++    cfg.getString("Network", "TcpHost", tcp_host_s);
++    cfg.getInt   ("Network", "TcpPort", tcp_port_i);
++
++    bool only_active = false;
++    bool full_array = true;
++    cfg.getBool("Feedback", "OnlyActive", only_active);
++    cfg.getBool("Feedback", "FullArray",  full_array);
++
++    udp_target_host  = QHostAddress(udp_host_s);
++    udp_target_port  = static_cast<quint16>(udp_port_i);
++    tcp_listen_host  = QHostAddress(tcp_host_s);
++    tcp_listen_port  = static_cast<quint16>(tcp_port_i);
++    send_only_active = only_active;
++    send_full_array  = full_array;
++
++    return true;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++GET_INTERFACE_DEVICE(PyBridge)
+-- 
+2.34.1
+

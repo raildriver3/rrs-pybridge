@@ -1,0 +1,12 @@
+_pybridge_build/
+_build/
+build/
+artifacts/
+**/__pycache__/
+*.pyc
+*.egg-info/
+*.dll
+*.so
+*.dylib
+!prebuilt/**/*.so
+!prebuilt/**/*.dll

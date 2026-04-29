@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Config>
+    <!--
+        Конфигурация плагина pybridge:
+        feedback_signals транслируются в UDP (по умолчанию loopback:54321)
+        управляющие команды принимаются в TCP (loopback:54322)
+        Формат — newline-delimited JSON.
+    -->
+    <Network>
+        <UdpHost>127.0.0.1</UdpHost>
+        <UdpPort>54321</UdpPort>
+        <TcpHost>127.0.0.1</TcpHost>
+        <TcpPort>54322</TcpPort>
+    </Network>
+
+    <Feedback>
+        <!-- Если 1 — отправляем все 1000 сигналов как массив,
+             иначе словарь { "<index>": value }. -->
+        <FullArray>1</FullArray>
+        <!-- Игнорируется при FullArray=1. -->
+        <OnlyActive>0</OnlyActive>
+    </Feedback>
+</Config>

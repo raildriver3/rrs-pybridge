@@ -1,0 +1,114 @@
+name: build pybridge
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ ninja-build qt6-base-dev qt6-tools-dev
+
+      - name: Install recent CMake (RRS needs >=3.29 in some subdirs)
+        uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "3.29.6"
+
+      - name: Build pybridge.so
+        env:
+          WORK_DIR: ${{ github.workspace }}/_build
+        run: |
+          bash scripts/build_pybridge_only.sh v1.9.0-devel
+          mkdir -p artifacts
+          cp _build/RRS/plugins/pybridge.so artifacts/
+          cp _build/RRS/lib/*.so artifacts/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pybridge-linux-x86_64
+          path: artifacts/
+
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.6.3"
+          host: windows
+          target: desktop
+          arch: win64_msvc2019_64
+          modules: ""
+          cache: true
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build pybridge.dll
+        shell: pwsh
+        run: |
+          $env:WORK_DIR = "$pwd\_build"
+          New-Item -ItemType Directory -Force -Path $env:WORK_DIR | Out-Null
+          Set-Location $env:WORK_DIR
+          git clone --branch v1.9.0-devel --depth 1 https://github.com/maisvendoo/RRS.git
+          Set-Location RRS
+          git apply --whitespace=nowarn "$env:GITHUB_WORKSPACE\integrate-into-RRS.patch"
+          @"
+          cmake_minimum_required(VERSION 3.16)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+          project(RRS_pybridge_only VERSION 1.9.0)
+          add_subdirectory(CfgReader)
+          add_subdirectory(libJournal)
+          add_subdirectory(filesystem)
+          add_subdirectory(simulator/physics)
+          add_subdirectory(simulator/solver)
+          add_subdirectory(simulator/device)
+          add_subdirectory(simulator/pybridge)
+          "@ | Set-Content -Encoding UTF8 CMakeLists.txt
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target pybridge --config Release
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\artifacts" | Out-Null
+          Get-ChildItem -Recurse -Filter pybridge.dll | Copy-Item -Destination "$env:GITHUB_WORKSPACE\artifacts"
+          Get-ChildItem -Recurse -Filter "*.dll" -Path bin,lib,plugins -ErrorAction SilentlyContinue | Copy-Item -Destination "$env:GITHUB_WORKSPACE\artifacts"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pybridge-windows-x86_64
+          path: artifacts/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Zip artifacts
+        run: |
+          cd artifacts
+          for d in */; do
+            (cd "$d" && zip -r "../${d%/}.zip" .)
+          done
+          ls -la
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.zip

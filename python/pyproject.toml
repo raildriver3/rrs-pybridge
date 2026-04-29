@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyrrs"
+version = "0.1.0"
+description = "Python client for the RRS (Russian Railway Simulator) pybridge plugin"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "GPL-3.0-or-later"}
+authors = [{name = "RRS contributors"}]
+keywords = ["rrs", "railway", "simulator", "telemetry"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Games/Entertainment :: Simulation",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+]
+
+[project.urls]
+Homepage = "https://github.com/maisvendoo/RRS"
+Source   = "https://github.com/maisvendoo/RRS/tree/v1.9.0-devel/simulator/pybridge"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pyrrs*"]
