@@ -81,7 +81,11 @@ jobs:
           add_subdirectory(simulator/device)
           add_subdirectory(simulator/pybridge)
           "@ | Set-Content -Encoding UTF8 CMakeLists.txt
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
+          # /Zc:strictStrings- is needed because upstream libJournal/src/JournalSyslog.cpp
+          # passes a string literal to wsyslog's openlog(char*, int, int).
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release `
+                -DCMAKE_CXX_FLAGS="/Zc:strictStrings-" `
+                -DCMAKE_C_FLAGS="/Zc:strictStrings-"
           cmake --build build --target pybridge --config Release
           New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\artifacts" | Out-Null
           Get-ChildItem -Recurse -Filter pybridge.dll | Copy-Item -Destination "$env:GITHUB_WORKSPACE\artifacts"

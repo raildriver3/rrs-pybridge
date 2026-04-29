@@ -80,7 +80,36 @@ RRS уже умеет грузить **одну** DLL как «control panel» (
 
 ## Установка плагина в RRS
 
-### Способ 1: применить готовый патч (рекомендуется)
+### Способ 0 (самый быстрый): один Python-скрипт
+
+```bash
+# Windows
+python tools\install.py "C:\Games\RRS"
+
+# Linux
+python tools/install.py ~/RRS
+```
+
+`install.py` сам:
+
+1. кладёт нужный `pybridge.dll` (Windows) или `pybridge.so` (Linux) из `prebuilt/` в `<RRS>/plugins/`,
+2. кладёт дефолтный `pybridge.xml` в `<RRS>/cfg/devices/pybridge/`,
+3. правит `<RRS>/cfg/control-panel.xml`: `Allow=1`, `Plugin=pybridge`, `ConfigDir=devices/pybridge` (с бэкапом `control-panel.xml.bak`),
+4. опционально стартует `RRS.exe` если передать `--launch`.
+
+Откатить:
+
+```bash
+python tools/install.py /path/to/RRS --uninstall
+```
+
+«Установить + запустить + сразу печатать телеметрию»:
+
+```bash
+python tools/run_telemetry.py /path/to/RRS
+```
+
+### Способ 1: применить готовый патч (для разработки)
 
 ```bash
 git clone https://github.com/maisvendoo/RRS.git
