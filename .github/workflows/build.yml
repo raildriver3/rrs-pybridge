@@ -72,6 +72,11 @@ jobs:
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
           set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+          # libJournal/CfgReader/etc do not annotate exports with
+          # __declspec(dllexport), so MSVC produces a .dll without an
+          # accompanying .lib import library. Force-export every symbol so
+          # downstream link steps (device, pybridge) actually resolve.
+          set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
           project(RRS_pybridge_only VERSION 1.9.0)
           add_subdirectory(CfgReader)
           add_subdirectory(libJournal)
